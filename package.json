@@ -1,9 +1,12 @@
 {
   "name": "dsh-paperang-print",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "type": "module",
   "description": "Print on a Paperang (喵喵机) P2 HD thermal printer from DSH: text, pasted images with preview, and a watched folder.",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
+  },
   "keywords": [
     "dsh-plugin",
     "paperang",

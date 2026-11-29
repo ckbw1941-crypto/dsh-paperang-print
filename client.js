@@ -52,7 +52,8 @@ window.__ModuleLoader__.load({
 .mmj-file{font-size:12px;opacity:.7;margin-bottom:8px}
 .mmj-thumb{max-width:100%;max-height:150px;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 12%,transparent);display:block;margin:0 auto 10px}
 .mmj-preview{margin-top:12px;border-top:1px dashed color-mix(in srgb,currentColor 14%,transparent);padding-top:10px}
-.mmj-prev-img{width:100%;max-height:420px;object-fit:contain;image-rendering:pixelated;border-radius:8px;border:1px solid color-mix(in srgb,currentColor 14%,transparent);margin:8px 0;display:block}
+.mmj-prev-box{max-height:420px;overflow:auto;border:1px solid color-mix(in srgb,currentColor 14%,transparent);border-radius:8px;margin:8px 0;padding:6px;overscroll-behavior:contain}
+.mmj-prev-img{display:block;margin:0 auto;image-rendering:pixelated;image-rendering:crisp-edges}
 `
 
     function installStyles(css) {
@@ -138,7 +139,8 @@ window.__ModuleLoader__.load({
     }
 
     async function fetchRpc(method, body) {
-      const response = await fetch(RPC.slice(1) + '/' + method, {
+      // 走 DSH 的精确 Fetch 路由：挂在 /api 下的固定路径，方法名放在信封里由宿主统一准入
+      const response = await fetch('api/paperang', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
@@ -215,6 +217,7 @@ window.__ModuleLoader__.load({
       const [image, setImage] = useState(null)
       const [preview, setPreview] = useState(null)
       const [dragOver, setDragOver] = useState(false)
+  const [zoom, setZoom] = useState(1)
       const [queue, setQueue] = useState({ pending: [], done: [], dir: '' })
       const [watching, setWatching] = useState({ running: false, pid: null })
       const [logs, setLogs] = useState([])
@@ -775,7 +778,23 @@ window.__ModuleLoader__.load({
                   h('span', null, '打印效果'),
                   h('b', null, `${preview.rows} 行 · ${preview.mm} mm · 浓度 ${preview.density} · ${preview.dither ? '灰阶' : '纯黑白'} · 宽 ${preview.scale}%`)
                 ),
-                h('img', { className: 'mmj-prev-img', src: preview.preview, alt: '打印预览' }),
+                h(
+                  'div',
+                  { className: 'mmj-prev-box' },
+                  h('img', {
+                    className: 'mmj-prev-img',
+                    src: preview.preview,
+                    alt: '打印预览',
+                    style: { width: `${(preview.width || 576) * zoom}px`, maxWidth: 'none' },
+                  })
+                ),
+                h(
+                  'div',
+                  { className: 'mmj-row' },
+                  h('button', { className: 'mmj-btn' + (zoom === 1 ? ' primary' : ''), disabled: busy, onClick: () => setZoom(1) }, '1:1 实际点阵'),
+                  h('button', { className: 'mmj-btn' + (zoom === 2 ? ' primary' : ''), disabled: busy, onClick: () => setZoom(2) }, '2× 放大'),
+                  h('span', { className: 'mmj-hint', style: { margin: 0 } }, '1:1 时屏幕上一个像素就是打印的一个点，和图里的清晰度一致')
+                ),
                 preview.shown_rows < preview.rows
                   ? h('div', { className: 'mmj-hint' }, '预览只截了上半截，实际会打完整。')
                   : null,

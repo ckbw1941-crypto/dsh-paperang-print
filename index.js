@@ -2,7 +2,7 @@
 // 把面板发来的请求转成对本地 Python 桥（py/mmj_bridge.py）的调用，
 // 并把结果包成 { ok, value } / { ok, error } 的信封回给浏览器面板。
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +27,8 @@ function readSettings(config) {
 }
 
 const RPC_CHANNEL = '/paperang'
+// DSH 的精确 Fetch 路由挂在保留前缀 /api 下（endpointFromPath 要求 path 以 `${channel}/` 开头）
+const FETCH_PATH = '/api/paperang'
 const PACKAGE_DIR = dirname(fileURLToPath(import.meta.url))
 const PY_DIR = join(PACKAGE_DIR, 'py')
 const IS_WINDOWS = process.platform === 'win32'
@@ -70,6 +72,19 @@ function activate(ctx, config) {
   const pidFile = join(dataDir, 'watch.pid')
   const watchDir = join(dataDir, '待打印')
   const logger = ctx.logger
+
+  // 面包屑：DSH 没有暴露插件日志文件，这里把启动事件追加到数据目录，方便自查通道与失败原因
+  const breadcrumbFile = join(dataDir, 'plugin.log')
+  function breadcrumb(text) {
+    try {
+      // 只留一段：超过 256KB 就停写，避免长期运行把日志撑爆
+      if (existsSync(breadcrumbFile) && statSync(breadcrumbFile).size > 256 * 1024) return
+      appendFileSync(breadcrumbFile, '[' + new Date().toISOString() + '] ' + text + '\n', 'utf8')
+    } catch {
+      /* 记不了就算了 */
+    }
+  }
+  breadcrumb('activate 开始（版本 ' + readVersion() + '）')
 
   function pythonForWatch() {
     const picked = pickPython()
@@ -445,7 +460,11 @@ function activate(ctx, config) {
     }
   }
 
+  // 运行时状态：便于面板/诊断确认当前是走 connection RPC 还是回落的 webServer 路由
+  const runtime = { via: 'none' }
+
   const handlers = {
+    version: async () => ({ version: readVersion(), channel: runtime.via }),
     paths: () => resolvePaths(),
     setup: () => setupRuntime(),
     status: () => bridgeCall({ op: 'status' }, 90000),
@@ -491,14 +510,36 @@ function activate(ctx, config) {
   let dispose = null
   let via = 'none'
 
+  // 首选 connection.fetch.register：注册一条「精确路径」的 Fetch 路由。
+  // 这条路由由 DSH 宿主统一准入（peer 必须是 owner），插件不需要也不应该自己去判权限，
+  // 也不依赖 webServer 字段（connection.rpc.handle 内部会读 owner.webServer，某些装载方式下会缺 inject）。
   try {
     const connection = ctx.get('connection')
-    if (connection && connection.rpc && typeof connection.rpc.handle === 'function') {
-      dispose = connection.rpc.handle(RPC_CHANNEL, invoke)
-      via = 'connection'
+    if (connection && connection.fetch && typeof connection.fetch.register === 'function') {
+      dispose = connection.fetch.register({
+        path: FETCH_PATH,
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: (request) => fetchRoute(request, invoke, breadcrumb),
+      })
+      via = 'fetch'
     }
   } catch (error) {
-    logger?.warn?.('[paperang] connection RPC 不可用，改用本地 HTTP 路由：' + describe(error))
+    breadcrumb('connection.fetch.register 失败：' + describe(error))
+    logger?.warn?.('[paperang] connection.fetch 不可用，改用 connection RPC：' + describe(error))
+  }
+
+  if (!dispose) {
+    try {
+      const connection = ctx.get('connection')
+      if (connection && connection.rpc && typeof connection.rpc.handle === 'function') {
+        dispose = connection.rpc.handle(RPC_CHANNEL, invoke)
+        via = 'connection'
+      }
+    } catch (error) {
+      breadcrumb('connection.rpc.handle 失败：' + describe(error))
+      logger?.warn?.('[paperang] connection RPC 不可用，改用本地 HTTP 路由：' + describe(error))
+    }
   }
 
   if (!dispose) {
@@ -511,6 +552,8 @@ function activate(ctx, config) {
     return
   }
 
+  runtime.via = via
+  breadcrumb('打印通道已就绪：' + via)
   logger?.info?.('[paperang] 打印通道已就绪（' + via + '）')
 
   // 预热：先把常驻进程拉起来并 import 好 numpy/Pillow/bleak（约 1~2 秒），
@@ -539,6 +582,14 @@ function activate(ctx, config) {
 
 function describe(error) {
   return String((error && error.message) || error)
+}
+
+function readVersion() {
+  try {
+    return JSON.parse(readFileSync(join(PACKAGE_DIR, 'package.json'), 'utf8')).version || 'unknown'
+  } catch {
+    return 'unknown'
+  }
 }
 
 const LOOPBACK_NAMES = new Set(['localhost', '127.0.0.1', '::1', '0.0.0.0', '::'])
@@ -605,6 +656,23 @@ async function readJsonBody(request, limitBytes = 32 * 1024 * 1024) {
   }
 }
 
+/**
+ * 取 DSH 宿主的准入检查结果：{ available, rejection }。
+ * rejection 为数字表示应回的拒绝状态码（403 跨源 / 401 未认证），undefined 表示放行；
+ * available 为 false 表示这个宿主没有该 API，调用方需自己兜底围栏。
+ * connection.requestRejection 内部做 Host/Origin 围栏 + 已认证 peer 校验，
+ * 是 DSH 认可的“谁可以调用这条本地 HTTP 路由”的唯一判断入口。
+ */
+function admitRejection(connection, request) {
+  if (!connection || typeof connection.requestRejection !== 'function') return { available: false }
+  try {
+    const rejection = connection.requestRejection(request)
+    return { available: true, rejection: typeof rejection === 'number' ? rejection : undefined }
+  } catch (error) {
+    return { available: false }
+  }
+}
+
 function installWebRoute(ctx, invoke, logger) {
   let webServer = null
   try {
@@ -614,6 +682,16 @@ function installWebRoute(ctx, invoke, logger) {
     return null
   }
   if (!webServer || typeof webServer.register !== 'function') return null
+
+  let connection = null
+  try {
+    connection = ctx.get('connection')
+  } catch {
+    connection = null
+  }
+  if (!connection || typeof connection.requestRejection !== 'function') {
+    logger?.warn?.('[paperang] 宿主没有 connection.requestRejection，本地路由只能退回自带的同源/回环校验')
+  }
 
   const route = {
     kind: 'prefix',
@@ -625,7 +703,16 @@ function installWebRoute(ctx, invoke, logger) {
           response.end('method not allowed')
           return
         }
-        if (!isTrustedLocalRequest(request, webServer)) {
+        // 先走宿主准入：未通过就按它给的状态码拒绝（403 跨源 / 401 未认证）
+        const admission = admitRejection(connection, request)
+        if (admission.available) {
+          if (admission.rejection !== undefined) {
+            response.writeHead(admission.rejection, { 'content-type': 'text/plain' })
+            response.end(admission.rejection === 401 ? 'unauthorized' : 'forbidden')
+            return
+          }
+        } else if (!isTrustedLocalRequest(request, webServer)) {
+          // 宿主没有这套 API（老版本）才退回自己的同源/回环围栏
           response.writeHead(403, { 'content-type': 'text/plain' })
           response.end('forbidden')
           return
@@ -664,5 +751,45 @@ function installWebRoute(ctx, invoke, logger) {
   } catch (error) {
     logger?.warn?.('[paperang] 本地 HTTP 路由注册失败：' + describe(error))
     return null
+  }
+}
+
+const MAX_BODY_BYTES = 32 * 1024 * 1024
+
+function textResponse(status, text) {
+  return new Response(text, { status, headers: { 'content-type': 'text/plain; charset=utf-8' } })
+}
+
+/**
+ * DSH 精确 Fetch 路由的入口：把 {type:'client-request', rpcId, method, payload}
+ * 信封交给 invoke，再包成 {type:'server-response', rpcId, result}。
+ * 准入（Host/Origin 围栏 + 必须是 owner peer）已由 DSH 宿主在路由分发前完成，
+ * 这里不再也不应该自作主张判权限。
+ */
+async function fetchRoute(request, invoke, breadcrumb) {
+  try {
+    if (request.method !== 'POST') return textResponse(405, 'method not allowed')
+    const raw = await request.text()
+    if (raw.length > MAX_BODY_BYTES) return textResponse(413, 'payload too large')
+    let body = null
+    try {
+      body = JSON.parse(raw)
+    } catch {
+      return textResponse(400, 'invalid json')
+    }
+    if (!body || typeof body !== 'object' || body.type !== 'client-request' || typeof body.method !== 'string') {
+      return textResponse(400, 'invalid envelope')
+    }
+    const result = await invoke(body.method, body.payload)
+    if (typeof breadcrumb === 'function') {
+      breadcrumb('请求 ' + body.method + ' → ' + (result.ok ? 'ok' : 'error:' + ((result.error && result.error.code) || 'unknown')))
+    }
+    return new Response(JSON.stringify({ type: 'server-response', rpcId: body.rpcId, result }), {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+    })
+  } catch (error) {
+    if (typeof breadcrumb === 'function') breadcrumb('请求处理异常：' + describe(error))
+    return textResponse(500, 'internal error')
   }
 }

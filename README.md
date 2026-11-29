@@ -88,3 +88,4 @@ MIT。与作业帮 / 喵喵机官方无关，是社区逆向实现。
 Print on a Paperang (喵喵机) P2 HD thermal printer from DSH — text, pasted images with a real bitmap preview, and a watched folder that prints automatically. The plugin ships a small Python bridge that talks BLE FF00 with the A5 protocol; nothing leaves the machine (only `pip install` touches the network, once).
 
 Install the repository as a DSH plugin, open 「喵喵机打印」 in the sidebar, press “Prepare environment” once, and pair the printer in Windows Bluetooth settings beforehand. Tested on Windows 11; the transport is `bleak`, so macOS/Linux should work in principle but is untested. MIT licensed, unaffiliated with the vendor.
+安全说明：面板与后端之间走 DSH 宿主的精确 Fetch 路由（/api/paperang，挂在保留前缀 /api 下），请求由宿主先做准入——未认证的浏览器请求、跨站请求在到达插件前就被拒绝；拿不到该能力的老运行时会依次回落到 connection RPC 与带宿主准入检查的本地路由。
